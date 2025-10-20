@@ -1,0 +1,12 @@
+[package]
+name = "meshtrack"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+meshtastic = "0.1"
+tokio = "1"
+gpx = "0.10"
+geo-types = "0.7"
+time = "0.3"
+chrono = "0.4"
