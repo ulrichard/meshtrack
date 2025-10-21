@@ -1,13 +1,13 @@
-use geo_types::{Point, coord};
-use gpx::{Gpx, GpxVersion, Track, TrackSegment, Waypoint, read};
+use geo_types::{Point, Rect, coord};
+use gpx::{Gpx, GpxVersion, Metadata, Track, TrackSegment, Waypoint, read};
 use meshtastic::api::StreamApi;
-use meshtastic::protobufs::{NodeInfo, PortNum, Position, User, from_radio::PayloadVariant};
-use meshtastic::types::NodeId;
+use meshtastic::protobufs::{PortNum, Position, User, from_radio::PayloadVariant};
 use meshtastic::{Message, utils};
 use std::{
     collections::HashMap,
     fs::File,
     io::{BufReader, BufWriter},
+    path::{Path, PathBuf},
 };
 use time::OffsetDateTime;
 
@@ -30,7 +30,7 @@ async fn main() -> Result<(), Error> {
     let config_id = utils::generate_rand_id();
     let stream_api = stream_api.configure(config_id).await?;
 
-    let mut meshnode = MeshNode::new();
+    let mut meshnode = MeshNode::new()?;
 
     // This loop can be broken with ctrl+c, or by unpowering the radio.
     while let Some(decoded) = decoded_listener.recv().await {
@@ -51,29 +51,38 @@ async fn main() -> Result<(), Error> {
 }
 
 struct MeshNode {
-    peers: HashMap<u32, User>,
+    peers: HashMap<u32, (User, Gpx)>,
+    tracksdir: PathBuf,
 }
 
 impl MeshNode {
-    pub fn new() -> Self {
-        Self {
-            peers: HashMap::new(),
+    pub fn new() -> Result<Self, Error> {
+        #[allow(deprecated)]
+        let tracksdir = std::env::home_dir()
+            .unwrap()
+            .join(".local/share/meshtastic/tracks");
+        if !tracksdir.exists() {
+            std::fs::create_dir_all(&tracksdir)?;
         }
+        Ok(Self {
+            peers: HashMap::new(),
+            tracksdir,
+        })
     }
 
     pub fn payload_received(&mut self, plv: &PayloadVariant) -> Result<(), Error> {
         match plv {
             PayloadVariant::NodeInfo(nodeinfo) => {
                 if let Some(user) = &nodeinfo.user {
-                    self.peers.insert(nodeinfo.num, user.clone());
+                    self.set_peer_user(nodeinfo.num, user.clone())?;
                     if let Some(pos) = nodeinfo.position {
-                        self.position_received(&user, &pos)?;
+                        if let Some(trp) = Self::convert_trackpoint(&pos)? {
+                            self.add_peer_pos(nodeinfo.num, trp);
+                        }
                     }
                 }
             }
             PayloadVariant::Packet(mpacket) => {
-                let from = NodeId::new(mpacket.from);
-
                 if let Some(plv) = &mpacket.payload_variant {
                     if let meshtastic::protobufs::mesh_packet::PayloadVariant::Decoded(mdecoded) =
                         plv
@@ -82,17 +91,12 @@ impl MeshNode {
                         match portnum {
                             PortNum::NodeinfoApp => {
                                 let user = User::decode(mdecoded.payload.as_slice())?;
-                                self.peers.insert(mpacket.from, user);
+                                self.set_peer_user(mpacket.from, user.clone())?;
                             }
                             PortNum::PositionApp => {
                                 let pos = Position::decode(mdecoded.payload.as_slice())?;
-                                if let Some(user) = self.peers.get(&mpacket.from) {
-                                    self.position_received(&user, &pos)?;
-                                } else {
-                                    println!(
-                                        "user {} nor found for position: -> {:?}",
-                                        mpacket.from, pos
-                                    );
+                                if let Some(trp) = Self::convert_trackpoint(&pos)? {
+                                    self.add_peer_pos(mpacket.from, trp);
                                 }
                             }
                             PortNum::TelemetryApp => println!("  ignoring TelemetryApp"),
@@ -110,65 +114,6 @@ impl MeshNode {
             PayloadVariant::LogRecord(_log) => println!("  ignoring LogRecord"),
             _ => println!("  ignored (plv) -> {:?}", plv),
         }
-        Ok(())
-    }
-
-    fn position_received(&self, user: &User, pos: &Position) -> Result<(), Error> {
-        #[allow(deprecated)]
-        let tracksdir = std::env::home_dir()
-            .unwrap()
-            .join(".local/share/meshtastic/tracks");
-        if !tracksdir.exists() {
-            std::fs::create_dir_all(&tracksdir)?;
-        }
-        let today = chrono::offset::Local::now()
-            .date_naive()
-            .format("%Y-%m-%d")
-            .to_string();
-
-        if let Some(trp) = Self::convert_trackpoint(pos)? {
-            println!("{:?} -> {}", trp.point(), user.long_name);
-            let longuser = user
-                .long_name
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                .collect::<String>();
-            let filename = format!("{}_{}_{}.gpx", user.id, today, longuser);
-            let filename = tracksdir.join(filename);
-
-            let mut gpx = if filename.exists() {
-                let file = File::open(&filename)?;
-                let reader = BufReader::new(file);
-                read(reader)?
-            } else {
-                let track_segment = TrackSegment { points: vec![] };
-                let track = Track {
-                    name: Some(longuser),
-                    comment: None,
-                    description: Some("Track from meshtastic".into()),
-                    source: Some("https://meshtastic.org".into()),
-                    links: vec![],
-                    type_: None,
-                    number: None,
-                    segments: vec![track_segment],
-                };
-                Gpx {
-                    version: GpxVersion::Gpx11,
-                    creator: Some("meshtrack".into()),
-                    metadata: None,
-                    waypoints: vec![],
-                    tracks: vec![track],
-                    routes: vec![],
-                }
-            };
-
-            gpx.tracks[0].segments[0].points.push(trp);
-
-            let gpx_file = File::create(&filename).unwrap();
-            let buf = BufWriter::new(gpx_file);
-            gpx::write(&gpx, buf).unwrap();
-        }
-
         Ok(())
     }
 
@@ -197,4 +142,99 @@ impl MeshNode {
 
         Ok(None)
     }
+
+    fn set_peer_user(&mut self, id: u32, user: User) -> Result<(), Error> {
+        if let Some((_, gpx)) = self.peers.get(&id) {
+            self.peers.insert(id, (user, gpx.clone()));
+        } else {
+            let today = chrono::offset::Local::now()
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string();
+            let longuser = user
+                .long_name
+                .chars()
+                .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                .collect::<String>();
+            let filename = format!("{}_{}_{}.gpx", user.id, today, longuser);
+            let filename = self.tracksdir.join(filename);
+
+            let gpx = if filename.exists() {
+                let file = File::open(&filename)?;
+                let reader = BufReader::new(file);
+                read(reader)?
+            } else {
+                let track_segment = TrackSegment { points: vec![] };
+                let track = Track {
+                    name: Some(longuser.clone()),
+                    comment: None,
+                    description: Some("Track from meshtastic".into()),
+                    source: Some("https://meshtastic.org".into()),
+                    links: vec![],
+                    type_: None,
+                    number: None,
+                    segments: vec![track_segment],
+                };
+                Gpx {
+                    version: GpxVersion::Gpx11,
+                    creator: filename.to_str().map(|s| s.to_string()),
+                    metadata: None,
+                    waypoints: vec![],
+                    tracks: vec![track],
+                    routes: vec![],
+                }
+            };
+
+            self.peers.insert(id, (user, gpx));
+        }
+
+        Ok(())
+    }
+
+    fn add_peer_pos(&mut self, id: u32, trp: Waypoint) {
+        if let Some((user, gpx)) = self.peers.get_mut(&id) {
+            println!("{:?} -> {}", trp.point(), user.long_name);
+            gpx.tracks[0].segments[0].points.push(trp);
+            Self::calculate_bounds(&mut *gpx);
+
+            if let Some(_md) = &gpx.metadata {
+                // this means we have non zero bounds
+                if let Some(filename) = &gpx.creator {
+                    let gpx_file = File::create(Path::new(&filename)).unwrap();
+                    let buf = BufWriter::new(gpx_file);
+                    gpx::write(&gpx, buf).unwrap();
+                }
+            }
+        }
+    }
+
+    fn calculate_bounds(gpx: &mut Gpx) {
+        let mut minp = gpx.tracks[0].segments[0].points[0].point();
+        let mut maxp = minp.clone();
+
+        gpx.tracks[0].segments[0].points.iter().for_each(|p| {
+            let p = p.point();
+            minp = coord!(x: min(p.x(), minp.x()), y: min(p.y(), minp.y())).into();
+            maxp = coord!(x: max(p.x(), maxp.x()), y: max(p.y(), maxp.y())).into();
+        });
+        let bounds = Rect::<f64>::new(minp.as_ref().clone(), maxp.as_ref().clone());
+        gpx.metadata = if bounds.min() != bounds.max() {
+            Some(Metadata {
+                name: None,
+                description: Some("Track from meshtastic".into()),
+                bounds: Some(bounds),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+    }
+}
+
+fn min(lhs: f64, rhs: f64) -> f64 {
+    if lhs < rhs { lhs } else { rhs }
+}
+
+fn max(lhs: f64, rhs: f64) -> f64 {
+    if lhs > rhs { lhs } else { rhs }
 }
