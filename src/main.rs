@@ -22,9 +22,22 @@ async fn main() -> Result<(), Error> {
         "Available ports: {:?} connecting to the first one",
         available_ports
     );
-    let entered_port = available_ports[0].clone();
+    let filtered_ports = available_ports
+        .iter()
+        .filter(|p| p.find("ACM").is_some() || p.find("USB").is_some())
+        .map(|p| p.clone())
+        .collect::<Vec<String>>();
+    let ports = if !filtered_ports.is_empty() {
+        filtered_ports
+    } else {
+        available_ports
+    };
+    if ports.is_empty() {
+        panic!("No meshtastic device connected");
+    }
+    let port = ports[0].clone();
 
-    let serial_stream = utils::stream::build_serial_stream(entered_port, None, None, None)?;
+    let serial_stream = utils::stream::build_serial_stream(port, None, None, None)?;
     let (mut decoded_listener, stream_api) = stream_api.connect(serial_stream).await;
 
     let config_id = utils::generate_rand_id();
@@ -194,7 +207,13 @@ impl MeshNode {
     fn add_peer_pos(&mut self, id: u32, trp: Waypoint) {
         if let Some((user, gpx)) = self.peers.get_mut(&id) {
             println!("{:?} -> {}", trp.point(), user.long_name);
-            gpx.tracks[0].segments[0].points.push(trp);
+            if let Some(last) = gpx.tracks[0].segments[0].points.last() {
+                if last.point() != trp.point() {
+                    gpx.tracks[0].segments[0].points.push(trp);
+                }
+            } else {
+                gpx.tracks[0].segments[0].points.push(trp);
+            }
             Self::calculate_bounds(&mut *gpx);
 
             if let Some(_md) = &gpx.metadata {
@@ -220,7 +239,6 @@ impl MeshNode {
         let bounds = Rect::<f64>::new(minp.as_ref().clone(), maxp.as_ref().clone());
         gpx.metadata = if bounds.min() != bounds.max() {
             Some(Metadata {
-                name: None,
                 description: Some("Track from meshtastic".into()),
                 bounds: Some(bounds),
                 ..Default::default()
